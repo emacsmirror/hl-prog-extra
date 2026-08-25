@@ -1226,6 +1226,8 @@ displayed, which both quiets the expected warnings and allows checking them."
   (declare (indent 2))
   `(let ((dir (make-temp-file "hl-prog-extra-tests" t))
          (hl-prog-extra-test-warning-list (list)))
+     ;; The preset resolution is memoized globally, keep tests independent.
+     (clrhash hl-prog-extra--preset-cache)
      ;; NOTE: `warning-minimum-level' can't be used to quiet these,
      ;; in batch mode the warning is written to stderr without checking it.
      (advice-add 'display-warning :override #'hl-prog-extra-test--warning-capture)
@@ -1362,6 +1364,238 @@ The checks that loop over them pass trivially otherwise."
           "char *s = \"a<span class='escape-glyph'>\\n</span>\nb\";")))
     (with-hl-prog-extra-test text-initial #'c-mode
       (should (equal text-expected (hl-prog-extra-test-html))))))
+
+
+;; ---------------------------------------------------------------------------
+;; Preset Mode Hierarchy Tests
+;;
+;; The walk is what lets a tree-sitter mode reach its classic mode's preset.
+;; These use synthetic modes rather than real tree-sitter modes, so the
+;; hierarchy under test is explicit and no grammar needs to be installed to
+;; run them.  A single check against the real `c-ts-mode' hierarchy follows,
+;; which doesn't need a grammar either.
+
+(defun hl-prog-extra-test-rules (text)
+  "Return a list of rules, with a single rule matching TEXT."
+  (list (list text 0 'comment 'font-lock-constant-face)))
+
+(defun hl-prog-extra-test-preset (text)
+  "Return a preset function, its rules identified by TEXT."
+  (lambda (&rest _args) (hl-prog-extra-test-rules text)))
+
+(defun hl-prog-extra-test--modes-define (modes)
+  "Define MODES, see `with-hl-prog-extra-test-modes'."
+  (pcase-dolist (`(,mode . ,props) modes)
+    (put mode 'derived-mode-parent (plist-get props :parent))
+    (put mode 'derived-mode-extra-parents (plist-get props :extra))
+    (let ((preset-fn (plist-get props :preset)))
+      (when preset-fn
+        (let ((preset-sym (intern (format "hl-prog-extra-preset-%s" mode))))
+          (defalias preset-sym preset-fn)
+          (provide preset-sym)))))
+  ;; The preset resolution is memoized globally, keep tests independent.
+  (clrhash hl-prog-extra--preset-cache))
+
+(defun hl-prog-extra-test--modes-clear (modes)
+  "Remove everything defined for MODES by `hl-prog-extra-test--modes-define'."
+  (pcase-dolist (`(,mode . ,_props) modes)
+    (put mode 'derived-mode-parent nil)
+    (put mode 'derived-mode-extra-parents nil)
+    (let ((preset-sym (intern (format "hl-prog-extra-preset-%s" mode))))
+      (fmakunbound preset-sym)
+      (setq features (delq preset-sym features))))
+  (clrhash hl-prog-extra--preset-cache))
+
+(defmacro with-hl-prog-extra-test-modes (modes &rest body)
+  "Run BODY with MODES defined, a list of (MODE . PROPERTIES).
+
+PROPERTIES may contain:
+- `:parent' the direct parent mode.
+- `:extra'  a list of modes, as registered by `derived-mode-add-parents'.
+- `:preset' the mode's preset function, no preset exists when omitted.
+
+Presets are defined in memory, without a file to load.
+Everything is removed on exit, even when BODY signals."
+  (declare (indent 1))
+  (let ((modes-sym (make-symbol "modes")))
+    `(let ((,modes-sym ,modes))
+       (unwind-protect
+           (progn
+             (hl-prog-extra-test--modes-define ,modes-sym)
+             ,@body)
+         (hl-prog-extra-test--modes-clear ,modes-sym)))))
+
+(ert-deftest preset-walk-extra-parent ()
+  "Check an extra-parent's preset is used when the mode has none of its own.
+This is how a tree-sitter mode reaches its classic mode's preset,
+`c++-ts-mode' registers `c++-mode' via `derived-mode-add-parents'."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-ts-mode :extra (hl-prog-extra-tests-classic-mode))
+        (hl-prog-extra-tests-classic-mode :preset ,(hl-prog-extra-test-preset "CLASSIC")))
+    (should
+     (equal
+      (hl-prog-extra-test-rules "CLASSIC")
+      (hl-prog-extra-preset 'hl-prog-extra-tests-ts-mode)))))
+
+(ert-deftest preset-walk-direct-parent-beats-extra-parent ()
+  "Check the direct parent's preset wins over an extra-parent's at the same level."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-child-mode
+         :parent hl-prog-extra-tests-direct-mode
+         :extra (hl-prog-extra-tests-extra-mode))
+        (hl-prog-extra-tests-direct-mode :preset ,(hl-prog-extra-test-preset "DIRECT"))
+        (hl-prog-extra-tests-extra-mode :preset ,(hl-prog-extra-test-preset "EXTRA")))
+    (should
+     (equal
+      (hl-prog-extra-test-rules "DIRECT")
+      (hl-prog-extra-preset 'hl-prog-extra-tests-child-mode)))))
+
+(ert-deftest preset-walk-breadth-first-nearest-wins ()
+  "Check the walk is breadth-first, the nearest ancestor's preset wins.
+A level-1 extra parent must beat a level-2 ancestor reached through the direct
+parent chain, which a depth-first walk would find first.
+`derived-mode-all-parents' orders these the wrong way around."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-child-mode
+         :parent hl-prog-extra-tests-direct-mode
+         :extra (hl-prog-extra-tests-near-mode))
+        (hl-prog-extra-tests-direct-mode :parent hl-prog-extra-tests-far-mode)
+        (hl-prog-extra-tests-near-mode :preset ,(hl-prog-extra-test-preset "NEAR"))
+        (hl-prog-extra-tests-far-mode :preset ,(hl-prog-extra-test-preset "FAR")))
+    (should
+     (equal
+      (hl-prog-extra-test-rules "NEAR")
+      (hl-prog-extra-preset 'hl-prog-extra-tests-child-mode)))))
+
+(ert-deftest preset-walk-cyclic-hierarchy ()
+  "Check a cyclic parent chain terminates instead of looping forever."
+  (with-hl-prog-extra-test-modes
+      '((hl-prog-extra-tests-cycle-a-mode :parent hl-prog-extra-tests-cycle-b-mode)
+        (hl-prog-extra-tests-cycle-b-mode :parent hl-prog-extra-tests-cycle-a-mode))
+    (should (null (hl-prog-extra-preset 'hl-prog-extra-tests-cycle-a-mode t)))))
+
+(ert-deftest preset-walk-stops-at-empty-preset ()
+  "Check an explicit but empty preset shadows its ancestors.
+Returning nothing is the preset author's intent for that mode,
+falling through to an ancestor would silently contradict it."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-empty-mode
+         :extra (hl-prog-extra-tests-shadowed-mode)
+         :preset ignore)
+        (hl-prog-extra-tests-shadowed-mode :preset ,(hl-prog-extra-test-preset "SHADOWED")))
+    (should (null (hl-prog-extra-preset 'hl-prog-extra-tests-empty-mode t)))))
+
+(ert-deftest preset-walk-stops-at-broken-preset ()
+  "Check a preset that fails to load shadows its ancestors.
+It's reported by its cause, not as missing, where \"not found\"
+would point the user at the wrong problem."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-broken-mode :parent hl-prog-extra-tests-shadowed-mode)
+        (hl-prog-extra-tests-shadowed-mode :preset ,(hl-prog-extra-test-preset "SHADOWED")))
+    (with-hl-prog-extra-test-preset-file "hl-prog-extra-preset-hl-prog-extra-tests-broken-mode.el"
+        "(error \"Broken preset\")\n(provide 'hl-prog-extra-preset-hl-prog-extra-tests-broken-mode)\n"
+      (ert-with-message-capture
+       messages
+       (should (null (hl-prog-extra-preset 'hl-prog-extra-tests-broken-mode)))
+       (should (null (string-match-p "not found" messages))))
+      (should (hl-prog-extra-test-warning-match-p "failed: Broken preset")))))
+
+(ert-deftest preset-walk-keyword-args-reach-the-ancestor ()
+  "Check keyword arguments are passed to a preset found on an ancestor."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-ts-mode :extra (hl-prog-extra-tests-classic-mode))
+        (hl-prog-extra-tests-classic-mode
+         :preset ,(lambda (&rest args) (hl-prog-extra-test-rules (format "%S" args)))))
+    (should
+     (equal
+      (hl-prog-extra-test-rules "(:opt t)")
+      (hl-prog-extra-preset 'hl-prog-extra-tests-ts-mode nil :opt t)))))
+
+(ert-deftest preset-cache-reuses-the-resolved-mode ()
+  "Check the hierarchy is walked once, a preset appearing later isn't picked up.
+Resolving means a `require' for each ancestor, which scans `load-path' in
+full when it finds nothing, so it must not repeat for every buffer."
+  (let ((mode 'hl-prog-extra-tests-cache-mode)
+        (preset-fn 'hl-prog-extra-preset-hl-prog-extra-tests-cache-mode))
+    (clrhash hl-prog-extra--preset-cache)
+    (unwind-protect
+        (progn
+          (should (null (hl-prog-extra-preset mode t)))
+          ;; The miss is what's cached, not just a found preset.
+          (should (null (gethash mode hl-prog-extra--preset-cache 'unresolved)))
+          ;; Now make the preset available, the cached miss must still win.
+          (defalias preset-fn (hl-prog-extra-test-preset "XX"))
+          (provide preset-fn)
+          (should (null (hl-prog-extra-preset mode t)))
+          ;; Clearing the cache is what picks it up.
+          (hl-prog-extra-refresh)
+          (should (equal (hl-prog-extra-test-rules "XX") (hl-prog-extra-preset mode t))))
+      (fmakunbound preset-fn)
+      (setq features (delq preset-fn features))
+      (clrhash hl-prog-extra--preset-cache))))
+
+(ert-deftest preset-cache-does-not-cache-the-rules ()
+  "Check the preset is called afresh, its rules depend on the keyword arguments.
+Caching what a preset returns would serve the first call's arguments to
+every later one."
+  (clrhash hl-prog-extra--preset-cache)
+  (unwind-protect
+      (progn
+        (should (consp (hl-prog-extra-preset "c-mode" t)))
+        (should (null (hl-prog-extra-preset "c-mode" t :no-string-escape t)))
+        (should (consp (hl-prog-extra-preset "c-mode" t))))
+    (clrhash hl-prog-extra--preset-cache)))
+
+(ert-deftest preset-improper-list-is-rejected ()
+  "Check a preset returning a dotted pair is rejected instead of returned.
+The result is appended to `hl-prog-extra-list', an improper list there
+makes the whole list malformed."
+  (with-hl-prog-extra-test-modes
+      `((hl-prog-extra-tests-dotted-mode :preset ,(lambda (&rest _args) (cons 'a 'b))))
+    (let ((hl-prog-extra-test-warning-list (list)))
+      (advice-add 'display-warning :override #'hl-prog-extra-test--warning-capture)
+      (unwind-protect
+          (should (null (hl-prog-extra-preset 'hl-prog-extra-tests-dotted-mode t)))
+        (advice-remove 'display-warning #'hl-prog-extra-test--warning-capture))
+      (should (hl-prog-extra-test-warning-match-p "expected a list of rules")))))
+
+(ert-deftest preset-not-found-message-names-the-mode-the-same-way ()
+  "Check the message reads the same however the mode was passed in.
+A symbol & the string naming it are the same mode, reporting one quoted
+and the other bare would read as two different problems."
+  (with-temp-buffer
+    (setq-local major-mode 'hl-prog-extra-no-such-mode)
+    (let ((message-default nil)
+          (message-symbol nil)
+          (message-string nil))
+      (ert-with-message-capture messages (hl-prog-extra-preset) (setq message-default messages))
+      (ert-with-message-capture
+       messages (hl-prog-extra-preset 'hl-prog-extra-no-such-mode) (setq message-symbol messages))
+      (ert-with-message-capture
+       messages (hl-prog-extra-preset "hl-prog-extra-no-such-mode") (setq message-string messages))
+      (should (string-match-p "not found" message-default))
+      (should (equal message-default message-symbol))
+      (should (equal message-default message-string)))))
+
+(ert-deftest preset-walk-tree-sitter-mode ()
+  "Check a real tree-sitter mode resolves its classic mode's preset.
+The parent is registered by `derived-mode-add-parents' when the mode's file
+loads, skipped before Emacs 30 where that doesn't exist.
+
+NOTE: set `major-mode' instead of entering the mode, only the hierarchy is
+needed here & entering the mode would require the C grammar to be installed."
+  (skip-unless
+   (and (fboundp 'derived-mode-add-parents)
+        (fboundp 'treesit-available-p)
+        (treesit-available-p)
+        (require 'c-ts-mode nil t)))
+  ;; The preset resolution is memoized globally, keep tests independent.
+  (clrhash hl-prog-extra--preset-cache)
+  (let ((rules-classic (hl-prog-extra-preset "c-mode")))
+    (should (consp rules-classic))
+    (with-temp-buffer
+      (setq-local major-mode 'c-ts-mode)
+      (should (equal rules-classic (hl-prog-extra-preset))))))
 
 
 ;; ---------------------------------------------------------------------------

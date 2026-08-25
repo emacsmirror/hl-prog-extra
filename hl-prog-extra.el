@@ -186,7 +186,8 @@ Modifying this while the variable `hl-prog-extra-mode' is enabled requires calli
         (repeat :tag "Faces" :match ,repeat-match-non-empty (choice ,@face-widget-list)))))))
 
 (defcustom hl-prog-extra-preset nil
-  "Include the default preset for the major mode (when available)."
+  "Include the default preset for the major mode (when available).
+The nearest parent mode's preset is used when the mode has none of its own."
   :type 'boolean)
 
 (defcustom hl-prog-extra-global-ignore-modes nil
@@ -1008,18 +1009,129 @@ BOUND is only used to validate the state."
 
 ;; ---------------------------------------------------------------------------
 ;; Presets
+;;
+;; Per-major-mode rules are loaded on demand from files named
+;; `hl-prog-extra-preset-MODE.el' anywhere on `load-path'.  For `major-mode'
+;; MODE, a preset is the triple:
+;;
+;;   File:     hl-prog-extra-preset-MODE.el
+;;   Feature:  (provide 'hl-prog-extra-preset-MODE)
+;;   Function: (defun hl-prog-extra-preset-MODE (&rest args) RULES)
+;;
+;; The preset function returns a list of rules in the form taken by
+;; `hl-prog-extra-list'.
+;;
+;; NOTE: which mode in the hierarchy owns a preset is cached, since a `require'
+;; that finds nothing scans all of `load-path', for the mode & each ancestor.
+;; The rules are *not* cached, as they depend on the preset's keyword arguments.
+
+(defvar hl-prog-extra--preset-cache (make-hash-table :test 'eq)
+  "Hash table mapping a mode to the preset function resolved for it.
+
+Values:
+- absent - not resolved for this mode yet.
+- nil    - resolved, nothing in the mode's hierarchy has a preset.
+- SYMBOL - resolved, the preset function to call,
+           `ignore' when the preset is unusable.
+
+Cleared by `hl-prog-extra-refresh'.")
+
+(defun hl-prog-extra--preset-try-mode (mode)
+  "Attempt to load the preset for MODE.
+
+Return one of:
+- nil    - no preset file exists for MODE.
+- SYMBOL - the preset function, `ignore' when the preset file failed
+           to load or loaded without defining its function."
+  (declare (important-return-value t))
+  (let ((preset-sym (intern (concat "hl-prog-extra-preset-" (symbol-name mode)))))
+    (condition-case err
+        (cond
+         ;; NOTE: `require' returns nil for a preset that doesn't exist without
+         ;; signaling, the common case for a mode without a preset.
+         ((null (require preset-sym nil 'noerror))
+          nil)
+         ((fboundp preset-sym)
+          preset-sym)
+         (t
+          (error "Loaded but did not define function `%S'" preset-sym)))
+      (error
+       (lwarn 'hl-prog-extra :error "preset %S failed: %s" mode (error-message-string err))
+       ;; NOTE: the problem has been reported, use a function that returns no rules
+       ;; so callers don't report the preset as missing, which would mislead.
+       #'ignore))))
+
+(defun hl-prog-extra--preset-walk (mode)
+  "Search MODE and its parents for a preset, nearest ancestor first.
+
+Visit breadth-first: MODE, then each level of parents, the direct
+`derived-mode-parent' ahead of the `derived-mode-extra-parents'.
+So a tree-sitter mode reaches its classic equivalent one level up
+\(`c++-ts-mode' -> `c++-mode') before any farther ancestor.
+
+An unusable preset stops the search as well, falling back to an
+ancestor would hide the problem.
+
+Return the preset function or nil when nothing was found."
+  (declare (important-return-value t))
+  ;; NOTE: `derived-mode-all-parents' isn't used as it may order a generic
+  ;; ancestor before a specific one, `c++-ts-mode' for e.g. gives:
+  ;; `(c++-ts-mode c-ts-base-mode prog-mode c++-mode)',
+  ;; where `c++-mode' must be checked before `prog-mode'.
+  ;; `visited' guards against cyclic hierarchies.
+  (let ((queue (list mode))
+        (visited nil)
+        (result nil))
+    (while (and queue (null result))
+      (let ((node (pop queue)))
+        (unless (memq node visited)
+          (push node visited)
+          (setq result (hl-prog-extra--preset-try-mode node))
+          (let ((parent (get node 'derived-mode-parent)))
+            (setq queue
+                  (append
+                   queue
+                   (and parent (list parent))
+                   (get node 'derived-mode-extra-parents)))))))
+    result))
+
+(defun hl-prog-extra--preset-resolve (mode)
+  "Return the preset function for MODE or nil when nothing was found.
+
+Memoized, the hierarchy is walked once per mode,
+see `hl-prog-extra--preset-cache'."
+  (declare (important-return-value t))
+  ;; NOTE: nil is a valid cached value (nothing found),
+  ;; so an absent entry needs its own default.
+  (let ((result (gethash mode hl-prog-extra--preset-cache 'unresolved)))
+    (when (eq result 'unresolved)
+      (setq result (hl-prog-extra--preset-walk mode))
+      (puthash mode result hl-prog-extra--preset-cache))
+    result))
 
 ;;;###autoload
 (defun hl-prog-extra-preset (&rest args)
   "Load a preset for the current mode.
 ARGS: The first two arguments are positional.
-The first is MODE-VALUE to override the current `major-mode'.
+The first is MODE-VALUE to override the current `major-mode',
+as a symbol or a string.
 The second is QUIET; when non-nil, don't show a message
-when the preset isn't found.
+when the preset isn't found.  This doesn't suppress warnings
+about an unusable preset.
 The rest are expected to be keyword arguments
 to control the behavior of each preset;
-see each preset's documentation for available keywords."
+see each preset's documentation for available keywords.
+
+The mode's parents are searched when it has no preset of its own,
+nearest ancestor first.  A preset that returns no rules still counts,
+its ancestors aren't used.
+
+This must be called after the mode has been loaded,
+or it will not work properly."
   (declare (important-return-value t))
+  ;; NOTE: A mode's parents may not be known until the mode has been loaded
+  ;; (tree-sitter modes for example).
+  ;; A failed lookup is remembered until `hl-prog-extra-refresh' is called.
   (let ((mode-value nil)
         (quiet nil)
         (args-positional t)
@@ -1039,38 +1151,33 @@ see each preset's documentation for available keywords."
           (incf args-count)
           (setq args (cdr args))))))
 
-    (unless mode-value
-      (setq mode-value (symbol-name major-mode)))
-    ;; NOTE: `intern-soft' could be used to avoid adding symbols to the obarray
-    ;; for presets that don't exist, however `require' is still needed to load
-    ;; the feature, so error handling remains necessary either way.
-    (let ((preset-sym (intern (concat "hl-prog-extra-preset-" mode-value)))
-          (load-error nil))
+    ;; The mode may be a symbol or a string, everything after this uses a symbol,
+    ;; so a mode reads the same way in a message however it was passed in.
+    (cond
+     ((null mode-value)
+      (setq mode-value major-mode))
+     ((stringp mode-value)
+      (setq mode-value (intern mode-value))))
+
+    (let* ((preset-fn (hl-prog-extra--preset-resolve mode-value))
+           (result (and preset-fn (apply preset-fn args))))
       (cond
-       ((condition-case err
-            (require preset-sym nil 'noerror)
-          (error
-           (lwarn
-            'hl-prog-extra
-            :error "preset %S failed: %s" mode-value (error-message-string err))
-           (setq load-error t)
-           nil))
-        (cond
-         ((fboundp preset-sym)
-          (apply preset-sym args))
-         (t
-          (lwarn
-           'hl-prog-extra
-           :error "preset %S loaded but did not define function `%S'" mode-value preset-sym)
-          ;; The caller appends this to `hl-prog-extra-list',
-          ;; returning the string from `lwarn' would create a malformed list.
-          nil)))
-       (t
-        ;; NOTE: `require' returns nil for a preset that doesn't exist without
-        ;; signaling, the common case for modes without a preset, which mode
-        ;; enabling quiets by passing QUIET, see `hl-prog-extra--mode-enable'.
-        (unless (or quiet load-error)
+       ;; NOTE: only report a mode whose hierarchy held no preset at all.
+       ;; Mode enabling quiets this by passing QUIET,
+       ;; see `hl-prog-extra--mode-enable'.
+       ((null preset-fn)
+        (unless quiet
           (message "hl-prog-extra: preset %S not found!" mode-value))
+        nil)
+       ;; NOTE: `proper-list-p' where `listp' would also accept a dotted
+       ;; pair, which the caller appends to `hl-prog-extra-list',
+       ;; leaving that list improper.
+       ((proper-list-p result)
+        result)
+       (t
+        (lwarn
+         'hl-prog-extra
+         :error "preset function `%S' returned %S, expected a list of rules" preset-fn result)
         nil)))))
 
 
@@ -1106,8 +1213,11 @@ see each preset's documentation for available keywords."
 
 ;;;###autoload
 (defun hl-prog-extra-refresh ()
-  "Update internal data after changing `hl-prog-extra-list'."
+  "Update internal data after changing `hl-prog-extra-list'.
+Also forgets which mode owns which preset, so a preset installed
+mid-session is picked up."
   (declare (important-return-value nil))
+  (clrhash hl-prog-extra--preset-cache)
   (when hl-prog-extra--data
     (hl-prog-extra--mode-disable)
     (hl-prog-extra--mode-enable)))
@@ -1133,7 +1243,6 @@ see each preset's documentation for available keywords."
          ;; Not in the mini-buffer.
          (null (minibufferp))
          ;; Not a special mode (package list, tabulated data, ...)
-         ;; The buffer should be derived from `text-mode' or `prog-mode'.
          (null (derived-mode-p 'special-mode))
          ;; Not explicitly ignored.
          (null (memq major-mode hl-prog-extra-global-ignore-modes))

@@ -126,7 +126,8 @@ The following function returns a list of values associated with a major mode.
    Optional arguments:
 
    ``major-mode``
-      The major mode to load a preset for (as a string), this defaults to the current major mode.
+      The major mode to load a preset for (as a symbol or string),
+      this defaults to the current major mode.
    ``quiet``
       No message when there is no preset for the ``major-mode``.
 
@@ -135,6 +136,17 @@ The following function returns a list of values associated with a major mode.
       Keyword value style arguments are to be used with common argument (for example) ``:no-string-escape``.
 
       See the preset function's doc-string for details.
+
+A mode without a preset of its own falls back to its parents,
+nearest ancestor first.
+This is how a tree-sitter mode finds the preset of the mode it replaces,
+``c++-ts-mode`` uses the ``c++-mode`` preset,
+``python-ts-mode`` uses the ``python-mode`` preset and so on
+(they register the association themselves, this package doesn't map them).
+
+A mode that has a preset but whose preset returns nothing
+stops the search instead of falling back,
+so a preset may deliberately opt out of an ancestor's rules.
 
 Currently presets are included for:
 
