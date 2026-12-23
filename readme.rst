@@ -140,6 +140,7 @@ Currently presets are included for:
 
 - ``c++-mode``
 - ``c-mode``
+- ``glsl-mode``
 - ``lua-mode``
 - ``python-mode``
 
