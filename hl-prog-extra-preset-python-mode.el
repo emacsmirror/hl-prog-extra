@@ -58,13 +58,13 @@
               ;; "\n" and similar single escape characters.
               "[abnrtfv\"\\\\]\\|"
               ;; "\x00" number (always exactly two).
-              "x[0-9a-zA-Z]\\{2\\}\\|"
+              "x[0-9a-fA-F]\\{2\\}\\|"
               ;; "\u0000" unicode.
               "u[0-9a-fA-F]\\{4\\}\\|"
               ;; "\000" octal.
-              "[0-7]{1,3}\\|"
+              "[0-7]\\{1,3\\}\\|"
               ;; "\N{NAMED UNICODE}".
-              "N{[A-Z\\s\\-]+}\\|"
+              "N{[A-Za-z0-9 -]+}\\|"
               ;; Trailing slash to escape a newline (continue string).
               "\n"
               ;; End group.
