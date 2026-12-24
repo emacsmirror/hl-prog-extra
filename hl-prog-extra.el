@@ -860,11 +860,9 @@ Return a list of (regex-list face-vector uniq-vector is-complex-comment is-compl
               ;; complex since state isn't maintained between calls to this function.
               ;; So unless there is an important use-case for this, accept the limitation since
               ;; not being able to properly match symbols in code is a much larger limitation.
-              (when (or (ppss-string-terminator state-at-pt-next)
-                        (ppss-comment-depth state-at-pt-next))
-                (let ((comment-or-string-start (ppss-comment-or-string-start state-at-pt-next)))
-                  (when (<= (point) comment-or-string-start)
-                    (setq bound-context-clamp comment-or-string-start))))
+              (let ((comment-or-string-start (ppss-comment-or-string-start state-at-pt-next)))
+                (when (and comment-or-string-start (<= (point) comment-or-string-start))
+                  (setq bound-context-clamp comment-or-string-start)))
 
               (cond
                ((re-search-forward re-context (or bound-context-clamp bound-context) t)
@@ -908,8 +906,7 @@ Return a list of (regex-list face-vector uniq-vector is-complex-comment is-compl
                    ;; Multiple regions, handle the first, store the rest
                    ;; in the stack to be returned before further searching.
                    (t
-                    (setq hl-prog-extra--data-match-stack (cons end-final beg-end-index-list))
-                    (hl-prog-extra--match-impl-precalc bound)
+                    (hl-prog-extra--match-impl-precalc (cons end-final beg-end-index-list) bound)
                     ;; Don't step into the next context, allow for the remaining
                     ;; items in the stack to be handled first.
                     (setq bound-context-clamp nil))))
@@ -930,45 +927,40 @@ Return a list of (regex-list face-vector uniq-vector is-complex-comment is-compl
                   (parse-partial-sexp (point) bound nil nil state-at-pt 'syntax-table)))))))
     found))
 
-(defun hl-prog-extra--match-impl-precalc (bound)
-  "Set the match state based on pre-calculated values.
-BOUND is only used to validate the state."
+(defun hl-prog-extra--match-impl-precalc (stack bound)
+  "Set the match state from the first pre-calculated item of STACK, storing the rest.
+STACK has the form of `hl-prog-extra--data-match-stack' & must not be nil.
+The point moves to the next item or the end of the match, no further than BOUND."
   (declare (important-return-value nil))
-  (pcase-let ((`(,end-match ,item . ,item-list) hl-prog-extra--data-match-stack))
-    (cond
-     (item
-      (pcase-let ((`(,beg ,end ,index) item))
-        (hl-prog-extra--match-index-set beg end index)
+  (pcase-let ((`(,end-match (,beg ,end ,index) . ,item-list) stack))
+    (hl-prog-extra--match-index-set beg end index)
 
-        ;; Check this before using items in `hl-prog-extra--data-match-stack'.
-        (setq hl-prog-extra--data-match-stack-state
-              (cond
-               (item-list
-                ;; Drop the item just returned, keeping the head cons.
-                (setcdr hl-prog-extra--data-match-stack item-list)
-                ;; Go to the beginning of the next match to prevent the bounds from being reached.
-                ;;
-                ;; NOTE: step past the beginning of this match even when the next one
-                ;; starts there. Font lock guards against an expression that matches nothing
-                ;; looping forever by stepping over a match that didn't move the point,
-                ;; which leaves the point where this stack reads as stale on re-entry and
-                ;; every match after this one is dropped. Sub-expressions share a beginning
-                ;; whenever a group opens at the start of the match.
-                (goto-char (min (max (car (car item-list)) (1+ beg)) bound))
-                ;; Check that this is unchanged on re-entry.
-                (cons (point) (cons bound (buffer-chars-modified-tick))))
-               (t
-                (setq hl-prog-extra--data-match-stack nil)
-                ;; Go to the end of the whole match since there is no further data to parse.
-                ;; The last item can end before the whole match does when groups match out
-                ;; of their buffer order, stopping there would let another rule match
-                ;; inside this match and override a face the stack just applied.
-                (goto-char (min end-match bound))
-                nil)))
-        ;; Found.
-        t))
-     (t
-      nil))))
+    ;; Drop the item just returned.
+    (setq hl-prog-extra--data-match-stack (and item-list (cons end-match item-list)))
+
+    (goto-char
+     (min bound
+          (cond
+           ;; Go to the beginning of the next match to prevent the bounds from being reached.
+           ;;
+           ;; NOTE: step past the beginning of this match even when the next one
+           ;; starts there. Font lock guards against an expression that matches nothing
+           ;; looping forever by stepping over a match that didn't move the point,
+           ;; which leaves the point where this stack reads as stale on re-entry and
+           ;; every match after this one is dropped. Sub-expressions share a beginning
+           ;; whenever a group opens at the start of the match.
+           (item-list
+            (max (car (car item-list)) (1+ beg)))
+           ;; Go to the end of the whole match since there is no further data to parse.
+           ;; The last item can end before the whole match does when groups match out
+           ;; of their buffer order, stopping there would let another rule match
+           ;; inside this match and override a face the stack just applied.
+           (t
+            end-match))))
+
+    ;; Check that this is unchanged on re-entry, before using the remaining items.
+    (setq hl-prog-extra--data-match-stack-state
+          (and item-list (cons (point) (cons bound (buffer-chars-modified-tick)))))))
 
 (defun hl-prog-extra--match (bound)
   "MATCHER for the font lock keyword in `hl-prog-extra--data', until BOUND."
@@ -1002,7 +994,9 @@ BOUND is only used to validate the state."
 
   (cond
    (hl-prog-extra--data-match-stack
-    (hl-prog-extra--match-impl-precalc bound))
+    (hl-prog-extra--match-impl-precalc hl-prog-extra--data-match-stack bound)
+    ;; Found.
+    t)
    (t
     (hl-prog-extra--match-impl bound))))
 
