@@ -36,7 +36,7 @@
             (pcase arg-current
               (:no-string-escape
                (unless (memq v (list nil t))
-                 (error ":quiet expected a boolean"))
+                 (error ":no-string-escape expected a boolean"))
                (setq no-string-escape v))
               (:no-sphinx
                (unless (memq v (list nil t))

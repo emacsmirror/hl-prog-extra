@@ -1301,6 +1301,21 @@ The checks that loop over them pass trivially otherwise."
   (should-error (hl-prog-extra-preset "c-mode" nil :no-such-keyword t))
   (should-error (hl-prog-extra-preset "c-mode" nil :no-string-escape)))
 
+(ert-deftest preset-keyword-args-invalid-value ()
+  "Check the error for an invalid value names the keyword it was passed to."
+  (pcase-dolist (`(,mode . ,key)
+                 (list
+                  (cons "c-mode" :no-string-escape)
+                  (cons "c++-mode" :no-string-escape)
+                  (cons "glsl-mode" :no-string-escape)
+                  (cons "lua-mode" :no-string-escape)
+                  (cons "python-mode" :no-string-escape)
+                  (cons "python-mode" :no-sphinx)))
+    (ert-info
+     ((format "mode %S, keyword %S" mode key))
+     (let ((err (should-error (hl-prog-extra-preset mode nil key 'yes))))
+       (should (string-prefix-p (symbol-name key) (error-message-string err)))))))
+
 (ert-deftest preset-positional-args-too-many ()
   "Check more positional arguments than expected raises an error."
   (should-error (hl-prog-extra-preset "c-mode" nil 'extra)))
