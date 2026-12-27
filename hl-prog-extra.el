@@ -1090,9 +1090,7 @@ Return the preset function or nil when nothing was found."
           (let ((parent (get node 'derived-mode-parent)))
             (setq queue
                   (append
-                   queue
-                   (and parent (list parent))
-                   (get node 'derived-mode-extra-parents)))))))
+                   queue (and parent (list parent)) (get node 'derived-mode-extra-parents)))))))
     result))
 
 (defun hl-prog-extra--preset-resolve (mode)
