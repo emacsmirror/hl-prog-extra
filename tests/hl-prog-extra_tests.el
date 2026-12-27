@@ -745,6 +745,40 @@ INLINE-STYLE resolves named faces to their attributes."
         ;; Two matches, each with two sub-expressions.
         (should (equal 4 point-count))))))
 
+(ert-deftest subexpr-multiple-stale ()
+  "Check the remaining sub-expressions are dropped when they may no longer line up."
+  ;; Nothing else matches from where the first sub-expression leaves the point,
+  ;; so finding another match means the remaining one was used.
+  (let ((hl-prog-extra-list
+         (list
+          (list
+           "\\([a-z]+\\)=\\([a-z]+\\)"
+           (list 1 2)
+           'comment
+           (list 'hl-prog-extra-test-a 'hl-prog-extra-test-b))))
+        (text-initial "/* key=value */\n"))
+    (pcase-dolist (`(,description ,change-fn ,bound-offset ,expected)
+                   (list
+                    (list "unchanged" #'ignore 0 t)
+                    (list "point moved" (lambda () (forward-char 1)) 0 nil)
+                    ;; Insert after the bound, so the point & bound are unchanged.
+                    (list
+                     "buffer modified"
+                     (lambda ()
+                       (save-excursion
+                         (goto-char (point-max))
+                         (insert " ")))
+                     0 nil)
+                    (list "bound moved" #'ignore -1 nil)))
+      (ert-info
+       (description)
+       (with-hl-prog-extra-test text-initial #'c-mode
+         (let ((bound (point-max)))
+           (goto-char (point-min))
+           (should (hl-prog-extra--match bound))
+           (funcall change-fn)
+           (should (eq expected (hl-prog-extra--match (+ bound bound-offset))))))))))
+
 
 ;; ---------------------------------------------------------------------------
 ;; Font Lock Region Tests
