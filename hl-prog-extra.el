@@ -214,11 +214,12 @@ it should return non-nil to exclude this buffer from Global `hl-prog-extra' Mode
 ;; To avoid using stale data, ensure the state is what we expect from the last call.
 (defvar-local hl-prog-extra--data-match-stack nil
   "Internal data used for `hl-prog-extra--match' to do font locking.
-A cons of the end of the whole match and a list of (beg end face-index)
-items, one for each sub-expression left to highlight.")
-(defvar-local hl-prog-extra--data-match-stack-state nil
-  "Internal data used to ensure a stale stack is never used.
-The point, bound & modification tick of the last search, as (point bound . tick).")
+Nil when no items are left, otherwise a cons of the state expected on
+re-entry and the stack:
+- The point, bound & modification tick of the last search,
+  as (point bound . tick), used to ensure a stale stack is never used.
+- A cons of the end of the whole match and a list of (beg end face-index)
+  items, one for each sub-expression left to highlight.")
 
 (defconst hl-prog-extra--regexp-group-limit 255
   "The highest regex group number Emacs assigns (`MAX_REGNUM' in the C sources).
@@ -929,14 +930,11 @@ Return a list of (regex-list face-vector uniq-vector is-complex-comment is-compl
 
 (defun hl-prog-extra--match-impl-precalc (stack bound)
   "Set the match state from the first pre-calculated item of STACK, storing the rest.
-STACK has the form of `hl-prog-extra--data-match-stack' & must not be nil.
+STACK has the form of the `cdr' of `hl-prog-extra--data-match-stack' & must not be nil.
 The point moves to the next item or the end of the match, no further than BOUND."
   (declare (important-return-value nil))
   (pcase-let ((`(,end-match (,beg ,end ,index) . ,item-list) stack))
     (hl-prog-extra--match-index-set beg end index)
-
-    ;; Drop the item just returned.
-    (setq hl-prog-extra--data-match-stack (and item-list (cons end-match item-list)))
 
     (goto-char
      (min bound
@@ -958,9 +956,12 @@ The point moves to the next item or the end of the match, no further than BOUND.
            (t
             end-match))))
 
-    ;; Check that this is unchanged on re-entry, before using the remaining items.
-    (setq hl-prog-extra--data-match-stack-state
-          (and item-list (cons (point) (cons bound (buffer-chars-modified-tick)))))))
+    ;; Store the remaining items with the state to check for on re-entry.
+    (setq hl-prog-extra--data-match-stack
+          (and item-list
+               (cons
+                (cons (point) (cons bound (buffer-chars-modified-tick)))
+                (cons end-match item-list))))))
 
 (defun hl-prog-extra--match (bound)
   "MATCHER for the font lock keyword in `hl-prog-extra--data', until BOUND."
@@ -968,11 +969,8 @@ The point moves to the next item or the end of the match, no further than BOUND.
 
   (when hl-prog-extra--data-match-stack
     ;; Ensure stale data from this stack is never used (even though it's unlikely).
-    ;; See `hl-prog-extra--data-match-stack-state' for details.
-    (pcase-let ((`(,point-prev ,bound-prev . ,tick-prev) hl-prog-extra--data-match-stack-state))
+    (pcase-let ((`((,point-prev ,bound-prev . ,tick-prev) . ,_) hl-prog-extra--data-match-stack))
       (when (or
-             ;; Should never happen, added check for extra safety.
-             (null hl-prog-extra--data-match-stack-state)
              ;; The point moved since last search.
              (null (eq (point) point-prev))
              ;; The buffer text changed since last search,
@@ -989,12 +987,11 @@ The point moves to the next item or the end of the match, no further than BOUND.
              ;; correctly, whichever pass returns them.
              (and (null (eq bound bound-prev)) (null (eq point-prev bound-prev))))
 
-        (setq hl-prog-extra--data-match-stack-state nil)
         (setq hl-prog-extra--data-match-stack nil))))
 
   (cond
    (hl-prog-extra--data-match-stack
-    (hl-prog-extra--match-impl-precalc hl-prog-extra--data-match-stack bound)
+    (hl-prog-extra--match-impl-precalc (cdr hl-prog-extra--data-match-stack) bound)
     ;; Found.
     t)
    (t
@@ -1200,8 +1197,7 @@ or it will not work properly."
     (font-lock-remove-keywords nil (cdr hl-prog-extra--data))
     (font-lock-flush))
   (kill-local-variable 'hl-prog-extra--data)
-  (kill-local-variable 'hl-prog-extra--data-match-stack)
-  (kill-local-variable 'hl-prog-extra--data-match-stack-state))
+  (kill-local-variable 'hl-prog-extra--data-match-stack))
 
 ;;;###autoload
 (defun hl-prog-extra-refresh ()
